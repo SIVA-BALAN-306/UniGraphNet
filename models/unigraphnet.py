@@ -1,62 +1,40 @@
 # models/unigraphnet.py
 """
-UniGraphNet Pipeline  ─  GCN + U-Net + Deep U-Net Head
-=======================================================
+UniGraphNet: A three-stage thermal prediction model.
 
-Architecture Overview
----------------------
-Three models are chained and fused in a single end-to-end pipeline:
+Why combine GCN, U-Net, and Deep U-Net?
+  Heat flow in chips isn't just local—it spreads across the entire grid.
+  A single convolutional network struggles to capture these long-range effects.
+  So we use three complementary models:
 
-  Stage 1 – GCN (Graph Convolutional Network)
-  ─────────────────────────────────────────────
-  Input: [B, N, C]  (N = H*W grid nodes, C = in_channels)
-  - Two GCN layers capture long-range spatial dependencies
-    between cells on the grid graph.
-  - Output: [B, N, hidden]  → reshaped to [B, hidden, H, W]
-    This "graph feature map" encodes global thermal context.
+  1. GCN (Graph Convolutional Network)
+     Treats the grid as a graph of connected cells and learns how heat
+     propagates from one cell to its neighbors. Captures long-range effects.
 
-  Stage 2 – U-Net (Convolutional Encoder-Decoder)
-  ─────────────────────────────────────────────────
-  Input: original [B, C, H, W] image
-  - Lightweight encoder extracts local spatial features.
-  - The encoder bottleneck is fused with the GCN feature map
-    via channel-wise concatenation + a 1×1 conv.
-  - Decoder upsamples back to [B, F, H, W] with skip connections.
+  2. Lightweight U-Net
+     A standard encoder-decoder that extracts local spatial features at
+     multiple scales. We fuse the GCN output into its bottleneck so that
+     global context influences the local feature extraction.
 
-  Stage 3 – Deep U-Net Regression Head
-  ──────────────────────────────────────
-  Input: [B, C + F, H, W]  (original input + U-Net fused features)
-  - Deep U-Net with 4 encoder stages, bottleneck, and 4 decoder stages.
-  - Produces the final temperature prediction [B, 1, H, W].
+  3. Deep U-Net Head
+     A powerful regression model with 4 levels of encoding/decoding.
+     Takes the enriched features from both GCN and U-Net and produces
+     the final temperature map.
 
-Data Flow
----------
-  x [B,C,H,W]
-      │
-      ├──→ GCN ──────────────────────────────────────────┐
-      │    reshape [B,hidden,H,W]                         │
-      │                                                   │
-      ├──→ UNet Encoder ──→ fuse(gcn_feat) ──→ UNet Dec ─┤
-      │                                                   │
-      └──────────────────────────────────────────────────→ cat → DeepUNetHead ──→ pred [B,1,H,W]
+Data flow:
+  Input power, floorplan, etc.
+    ↓
+  GCN extracts global patterns
+    ↓
+  U-Net extracts local multi-scale patterns (fused with GCN)
+    ↓
+  Deep U-Net Head combines everything → final temperature prediction
 
-Benefits of Integration
------------------------
-* GCN:          captures non-local cell interactions (long-range heat flow)
-* U-Net:        multi-scale local spatial feature extraction + skip connections
-* DeepUNetHead: powerful spatial regression with deep encoder-decoder head
-* Fusion:       each model compensates the others' weaknesses; GCN provides
-                global context to the convolutional stages, while U-Net
-                provides spatially-aligned multi-scale features to the head.
-
-Usage
------
-    from models.unigraphnet import UniGraphNet
-    from utils.graph import build_grid_edge_index
-
-    edge_index = build_grid_edge_index(60, 60)
-    model = UniGraphNet(edge_index, in_channels=9, H=60, W=60)
-    pred = model(x)   # x: [B, 9, 60, 60]  → pred: [B, 1, 60, 60]
+This design works because:
+  - GCN handles what convolutions miss (non-local interactions)
+  - U-Net handles multi-scale spatial features and their hierarchies
+  - Deep U-Net Head has enough capacity to learn complex thermal dynamics
+  - The fusion allows each stage to inform the others
 """
 
 import torch
@@ -65,10 +43,9 @@ import torch.nn.functional as F
 from torch_geometric.nn import GCNConv
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Helper: double conv block
-# ─────────────────────────────────────────────────────────────────────────────
-
+# Standard double conv block: Conv → BatchNorm → ReLU twice
+# This is a building block used throughout the U-Net layers.
+# We use it enough times that it makes sense to have it as a helper.
 def _double_conv(in_ch: int, out_ch: int) -> nn.Sequential:
     return nn.Sequential(
         nn.Conv2d(in_ch, out_ch, 3, padding=1, bias=False),
@@ -80,16 +57,15 @@ def _double_conv(in_ch: int, out_ch: int) -> nn.Sequential:
     )
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Stage 1: GCN – Graph Convolutional Network
-# ─────────────────────────────────────────────────────────────────────────────
-
+# Stage 1: Graph-based convolutions for long-range heat propagation
 class GCNStage(nn.Module):
     """
-    Two-layer GCN that processes each grid cell as a graph node.
-
-    Input : x [B, C, H, W] and edge_index [2, E]
-    Output: [B, gcn_hidden, H, W]   – reshaped graph feature map
+    Uses graph convolutions to let each cell "communicate" with its neighbors.
+    The edge_index defines a regular grid graph where each cell connects to
+    its 4 neighbors. Two GCN layers allow information to propagate 2 steps away.
+    
+    Takes: input feature map [B, C, H, W] and the grid graph edges
+    Returns: refined features [B, gcn_hidden, H, W]
     """
 
     def __init__(self, in_channels: int, gcn_hidden: int = 32):
@@ -120,15 +96,14 @@ class GCNStage(nn.Module):
         return gcn_map
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Stage 2: Lightweight U-Net with GCN Fusion
-# ─────────────────────────────────────────────────────────────────────────────
-
+# Stage 2: Multi-scale spatial feature extraction with GCN fusion
 class UNetStage(nn.Module):
     """
-    Lightweight convolutional U-Net with GCN bottleneck fusion.
-
-    Output: upsampled feature map [B, unet_hidden, H, W]
+    A lightweight U-Net that learns multi-scale spatial patterns.
+    It encodes down (2 levels), fuses with the GCN map, then decodes back up.
+    The fusion point is where we combine global (GCN) and local (U-Net) context.
+    
+    Returns: feature map [B, unet_hidden, H, W]
     """
 
     def __init__(self, in_channels: int, gcn_hidden: int = 32,

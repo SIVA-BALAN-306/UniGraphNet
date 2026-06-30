@@ -1,12 +1,18 @@
-# train/evaluate_unigraphnet.py  –  UniGraphNet Pipeline Evaluation
+# train/evaluate_unigraphnet.py - Evaluate trained thermal prediction model
 """
-Evaluation script for the UniGraphNet GCN + U-Net + DeepUNetHead Pipeline.
+Test the model on held-out data and compute metrics.
 
-Run
----
-    python -m train.evaluate_unigraphnet
-    python -m train.evaluate_unigraphnet --ood
-    python -m train.evaluate_unigraphnet --lightweight
+We evaluate:
+  - MSE, MAE: how close predictions are to true temps
+  - R² score: goodness of fit
+  - Correlation: how well trends are captured
+  - Hotspot detection: can we find cells above 85°C?
+  - Visualization: plot predictions vs ground truth
+
+Run:
+    python -m train.evaluate_unigraphnet              # Evaluate on test set
+    python -m train.evaluate_unigraphnet --ood        # Test generalization
+    python -m train.evaluate_unigraphnet --lightweight # Evaluate smaller model
 """
 
 import sys, os

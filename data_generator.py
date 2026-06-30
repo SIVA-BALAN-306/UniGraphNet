@@ -1,32 +1,29 @@
 """
-data_generator.py  –  ThermalHotspotPrediction v3
-===================================================
-Enhanced physics-informed thermal data generator.
+Synthetic thermal chip data generator.
 
-  NEW in v3
-  ---------
-  1. Multi-core cluster floorplans  (1–4 CPU cores instead of 1 block)
-  2. GPU/accelerator zone           (high TDP, dense hotspot source)
-  3. Irregular zone shapes          (rotated rectangles, L-shapes, blobs)
-  4. Wider power / ambient ranges   (higher variance across chips)
-  5. --ood flag                     (out-of-distribution split)
-  6. Per-chip zone one-hot channel  (zone_onehot.npy  →  60×60×6 uint8)
-  7. Improved Jacobi convergence    (200 iterations for steadier fields)
-  8. Floorplan-type tag in meta.json
+Creates realistic chip floorplans and simulates heat diffusion across them.
+Each "chip" is a 60x60 grid where we place CPU cores, GPUs, caches, and other
+components. Then we solve the heat diffusion equation to get temperature maps.
 
-Saved per-chip files:
-  power.npy          (60×60 float32)
-  temperature.npy    (60×60 float32)
-  k_map.npy          (60×60 float32)
-  zone_map.npy       (60×60 object: zone name strings)
-  zone_onehot.npy    (60×60×6 uint8)   ← NEW
-  meta.json                             ← extended
+Features:
+  - Multi-zone floorplans (cores, accelerators, cache, etc.)
+  - Physics-informed steady-state heat diffusion (Jacobi method)
+  - Random power profiles and ambient temperatures to increase diversity
+  - Out-of-distribution (OOD) flag for testing generalization
+  - Per-chip metadata with zone labels for analysis
+
+Each generated chip contains:
+  power.npy       - Power consumption map (60x60)
+  temperature.npy - Ground truth temperature map (60x60)
+  k_map.npy       - Thermal conductivity map (60x60)
+  zone_map.npy    - Zone labels (which cells belong to which component)
+  zone_onehot.npy - One-hot encoded zones (useful for the neural network)
+  meta.json       - Metadata (zone names, ambient temp, etc.)
 
 Usage:
-    python data_generator.py
-    python data_generator.py --chips 500
-    python data_generator.py --chips 50 --ood
-    python data_generator.py --chips 100 --seed 7
+    python data_generator.py              # Generate 100 chips
+    python data_generator.py --chips 500  # Generate 500 chips
+    python data_generator.py --chips 50 --ood  # Out-of-distribution data
 """
 
 import argparse

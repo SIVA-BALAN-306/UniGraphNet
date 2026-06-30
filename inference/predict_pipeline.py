@@ -1,12 +1,13 @@
-# inference/predict_pipeline.py
+# inference/predict_pipeline.py - Run the trained model on any chip
 """
-Inference script for the UniGraphNet GCN + U-Net + DeepUNetHead Pipeline.
+Quickly predict temperature maps for chips without waiting for full evaluation.
 
-Usage
------
+Usage:
     python inference/predict_pipeline.py --chip data/chips/chip_000
-    python inference/predict_pipeline.py --chip data/chips/chip_000 \\
-                                          --chip data/chips/chip_005
+    python inference/predict_pipeline.py --chip data/chips/chip_000 --chip data/chips/chip_005
+
+This script loads the trained model and runs inference on one or more chips,
+then visualizes the predictions for quick inspection.
 """
 
 import sys, os

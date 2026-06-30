@@ -1,24 +1,18 @@
-# train/train_unigraphnet.py  –  UniGraphNet Pipeline
+# train/train_unigraphnet.py - Training the UniGraphNet model
 """
-Training script for the UniGraphNet GCN + U-Net + DeepUNetHead Pipeline.
+Train the three-stage thermal prediction pipeline.
 
-Pipeline Stages
----------------
-  1. GCN          – long-range graph convolutions across the thermal grid
-  2. U-Net        – multi-scale local feature extraction with GCN fusion
-  3. DeepUNetHead – deep U-Net regression head using enriched features
+What we're optimizing for:
+  1. Prediction accuracy: minimize the difference between predicted and true temps
+  2. Spatial smoothness: nearby cells should have similar temps (gradient penalty)
+  3. Hotspot detection: cells near 85°C are particularly important for chip design
+  4. Physics consistency: the Laplacian of temperature should match power density
 
-Losses
-------
-  * MSE           – primary regression loss
-  * Gradient      – spatial smoothness regularisation
-  * Focal Hotspot – upweights cells near the 85°C hotspot threshold
-  * Physics       – Laplacian(T) ∝ -P consistency check
+All these objectives are combined into a single loss function that balances them.
 
-Run
----
-    python -m train.train_unigraphnet
-    python -m train.train_unigraphnet --lightweight
+Run:
+    python -m train.train_unigraphnet              # Train with defaults
+    python -m train.train_unigraphnet --lightweight  # Smaller model
     python -m train.train_unigraphnet --epochs 50 --batch 8
 """
 
@@ -35,50 +29,57 @@ from datasets.chip_dataset import ChipDataset
 from models.unigraphnet import UniGraphNet
 from utils.graph import build_grid_edge_index
 
-# ─── Config ───────────────────────────────────────────────────────────────────
+# Training configuration
 DATA_DIR        = "data/chips"
 MODEL_PATH      = "models/unigraphnet_pipeline.pt"
-BATCH_SIZE      = 4
-EPOCHS          = 100
-LR              = 3e-4
-WEIGHT_DECAY    = 1e-4
-GRAD_SMOOTH_W   = 0.05
-HOTSPOT_LOSS_W  = 0.10
-PHYS_LOSS_W     = 0.01
-HOTSPOT_THRESH  = 85.0
-USE_KMAP        = True
-USE_ZONE        = True
-USE_AMBIENT     = True
-GCN_HIDDEN      = 32
-UNET_HIDDEN     = 32
-HEAD_HIDDEN     = 32
-MIN_CHIPS_WARN  = 20
+BATCH_SIZE      = 4                # Process 4 chips at a time
+EPOCHS          = 100              # Train for 100 passes through the data
+LR              = 3e-4             # Learning rate
+WEIGHT_DECAY    = 1e-4             # L2 regularization strength
+GRAD_SMOOTH_W   = 0.05             # Weight for spatial smoothness penalty
+HOTSPOT_LOSS_W  = 0.10             # Weight for hotspot detection accuracy
+PHYS_LOSS_W     = 0.01             # Weight for physics constraint
+HOTSPOT_THRESH  = 85.0             # Temperature threshold in Celsius
+USE_KMAP        = True              # Include thermal conductivity map as input
+USE_ZONE        = True              # Include zone labels as input
+USE_AMBIENT     = True              # Include ambient temperature as input
+GCN_HIDDEN      = 32                # Hidden dimension for GCN layers
+UNET_HIDDEN     = 32                # Hidden dimension for U-Net layers
+HEAD_HIDDEN     = 32                # Hidden dimension for the regression head
+MIN_CHIPS_WARN  = 20                # Warn if training set is too small
 DEVICE          = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-# ──────────────────────────────────────────────────────────────────────────────
 
 
-# ── Losses ────────────────────────────────────────────────────────────────────
-
+# Spatial smoothness loss: penalize large temperature jumps between neighbors
+# Heat doesn't typically change drastically from one cell to the next,
+# so we encourage smooth transitions.
 def gradient_loss(pred: torch.Tensor) -> torch.Tensor:
-    dy = pred[:, :, 1:, :] - pred[:, :, :-1, :]
-    dx = pred[:, :, :, 1:] - pred[:, :, :, :-1]
+    dy = pred[:, :, 1:, :] - pred[:, :, :-1, :]  # vertical differences
+    dx = pred[:, :, :, 1:] - pred[:, :, :, :-1]  # horizontal differences
     return dx.abs().mean() + dy.abs().mean()
 
 
+# Hotspot loss: care more about predicting temps near critical thresholds
+# This uses a sigmoid to gradually increase the weight for hotter regions.
+# Why? Because missing a 85°C hotspot is worse than being off by 1° in cool areas.
 def focal_hotspot_loss(pred: torch.Tensor, target: torch.Tensor,
                        thresh_norm: float = 0.6) -> torch.Tensor:
     weight = 1.0 + 4.0 * torch.sigmoid(10.0 * (target - thresh_norm))
     return (weight * (pred.squeeze(1) - target) ** 2).mean()
 
 
+# Physics constraint: enforce the heat diffusion equation
+# In steady state: Laplacian(T) ∝ Power Density
+# This regularizer makes the model learn physically plausible temperatures.
 def physics_residual_loss(pred: torch.Tensor,
                           power_ch: torch.Tensor) -> torch.Tensor:
     T   = pred
+    # Compute discrete Laplacian (sum of neighbors - 4*center)
     lap = (T[:, :, 2:,  1:-1] + T[:, :, :-2, 1:-1] +
            T[:, :, 1:-1, 2:]  + T[:, :, 1:-1, :-2] -
            4 * T[:, :, 1:-1, 1:-1])
     P_inner = power_ch[:, :, 1:-1, 1:-1]
-    return F.mse_loss(lap, -P_inner * 0.1)
+    return F.mse_loss(lap, -P_inner * 0.1)  # Penalize deviation from physics
 
 
 def combined_loss(pred, target, power_input,

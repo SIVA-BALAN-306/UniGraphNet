@@ -1,9 +1,16 @@
+"""
+Quick utility to inspect .npy files.
+
+Use this to debug and visualize numpy arrays saved from the data generator.
+Just update the file_path below and run: python decode.py
+"""
+
 import numpy as np
 
-# Path to the .npy file
-file_path = r"G:\C\venv\pro\data\chips\chip_000\power.npy"  # change path if needed
+# Update this path to inspect a different .npy file
+file_path = "data/chips/chip_000/power.npy"
 
-# Load the data
+# Load and display the data
 data = np.load(file_path, allow_pickle=True)
 
 # Print basic info
